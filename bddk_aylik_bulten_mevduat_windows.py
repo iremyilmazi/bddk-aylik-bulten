@@ -8,12 +8,16 @@ raporlari indirir ve Excel COM ile tek XLSX dosyasinda birlestirir.
 from pathlib import Path
 from urllib.parse import urlencode
 import argparse
+import html
+import os
+import tempfile
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile, BadZipFile
 import re
 import shutil
 import sys
 import time
 
-import pywintypes
 import win32com.client as win32
 from selenium import webdriver
 from selenium.webdriver.common.by import By
@@ -169,14 +173,7 @@ def cleanup_previous_outputs():
         if path.is_file() and path.stem in expected_names and path.suffix.lower() in expected_suffixes:
             path.unlink()
 
-    combined = DOWNLOAD_DIR / COMBINED_FILE_NAME
-    if combined.exists():
-        try:
-            combined.unlink()
-        except PermissionError as error:
-            raise RuntimeError(
-                f"'{COMBINED_FILE_NAME}' Excel'de acik olabilir. Kapatip tekrar deneyin."
-            ) from error
+    # Preserve the last successful consolidated report until a new one is ready.
 
 
 def build_excel_url(table_no: str, year: str, month: str, taraf_value: str = TARAF_MEVduAT_VALUE) -> str:
@@ -221,14 +218,125 @@ def download_report(driver, report: dict, year: str, month: str) -> Path:
     before_files = set(DOWNLOAD_DIR.glob("*"))
     driver.get(url)
     downloaded = wait_new_download(DOWNLOAD_DIR, before_files)
-    if not downloaded.read_bytes().startswith(b"PK"):
-        raise RuntimeError(f"Excel dosyasi bekleniyordu ama farkli dosya indirildi: {downloaded.name}")
+    validate_xlsx(downloaded)
     output_path = DOWNLOAD_DIR / f"{report['output_name']}.xlsx"
     if output_path.exists():
         output_path.unlink()
     downloaded.replace(output_path)
     print(f"Indirildi: {output_path.name}")
     return output_path
+
+
+
+def xlsx_sheet_names(archive):
+    root = ET.fromstring(archive.read("xl/workbook.xml"))
+    sheets = root.find("{*}sheets")
+    if sheets is None or not len(sheets):
+        raise ValueError("XLSX sayfa listesi bulunamadi.")
+    return [sheet.attrib["name"] for sheet in sheets]
+
+
+def validate_xlsx(path: Path):
+    """Reject incomplete downloads and non-XLSX files before Excel opens them."""
+    try:
+        with ZipFile(path) as archive:
+            for required in ("[Content_Types].xml", "xl/workbook.xml", "xl/_rels/workbook.xml.rels"):
+                archive.getinfo(required)
+            if len(archive.namelist()) != len(set(archive.namelist())):
+                raise ValueError("Tekrarlanan ZIP girdileri var.")
+            bad = archive.testzip()
+            if bad:
+                raise ValueError(f"ZIP CRC hatasi: {bad}")
+            return xlsx_sheet_names(archive)
+    except (BadZipFile, KeyError, ET.ParseError, ValueError, OSError, RuntimeError) as exc:
+        raise RuntimeError(f"Gecersiz/eksik XLSX: {path.name}: {exc}") from exc
+
+
+def source_sheet_name(name: str, used: set) -> str:
+    # Keep a trailing report period (YYYY_MM or YYYY_M) when shortening.
+    clean = re.sub(r"[\[\]:*?/\\\x00-\x1f]", "_", name).strip().strip("'") or "Sheet"
+    period = re.search(r"([_ -]\d{4}[_-]\d{1,2})$", clean)
+    tail = period.group(1) if period else ""
+    head = clean[:-len(tail)] if tail else clean
+    counter = 0
+    while True:
+        suffix = f"_{counter}" if counter else ""
+        candidate = head[:31-len(suffix)-len(tail)].rstrip(" '") + suffix + tail
+        if candidate and candidate.casefold() not in used and candidate.casefold() != "history":
+            used.add(candidate.casefold())
+            return candidate
+        counter += 1
+
+
+def prepare_source_xlsx(source: Path, destination: Path) -> Path:
+    """Repair only workbook sheet-name attributes, preserving all other ZIP parts.
+
+    Never rewrite cell data, styles, cached values or formulas. If a renamed
+    sheet is referenced elsewhere, stop rather than risk broken references.
+    """
+    names = validate_xlsx(source)
+    def valid(name):
+        return (0 < len(name) <= 31 and not re.search(r"[\[\]:*?/\\\x00-\x1f]", name)
+                and not name.startswith("'") and not name.endswith("'")
+                and name.casefold() != "history")
+    used = set()
+    changes = {}
+    pending = []
+    for name in names:
+        if valid(name) and name.casefold() not in used:
+            used.add(name.casefold())
+        else:
+            pending.append(name)
+    if len(set(names)) != len(names):
+        raise RuntimeError(f"Ayni sayfa adi birden fazla kez kullanilmis: {source.name}")
+    for name in pending:
+        changes[name] = source_sheet_name(name, used)
+    if not changes:
+        shutil.copy2(source, destination)
+        return destination
+
+    # Patch only the name attribute in the original XML, preserving namespace
+    # declarations, markup compatibility attributes and all unrelated bytes.
+    tag_pattern = re.compile(rb"<(?:[\w.-]+:)?sheet(?=\s)[^>]*>")
+    attr_pattern = re.compile(rb"(?<![\w:.-])name\s*=\s*(['\"])(.*?)\1", re.DOTALL)
+    with ZipFile(source) as archive:
+        original = archive.read("xl/workbook.xml")
+        seen = []
+        def patch_tag(match):
+            tag = match.group(0)
+            def patch_attr(attr):
+                old = html.unescape(attr.group(2).decode("utf-8"))
+                if old not in changes:
+                    return attr.group(0)
+                seen.append(old)
+                new = html.escape(changes[old], quote=True).encode("utf-8")
+                return attr.group(0)[:attr.start(2)-attr.start()] + new + attr.group(1)
+            return attr_pattern.sub(patch_attr, tag, count=1)
+        patched = tag_pattern.sub(patch_tag, original)
+        if sorted(seen) != sorted(changes):
+            raise RuntimeError(f"Sayfa adi XML duzeltmesi dogrulanamadi: {source.name}")
+        # Fail closed on literal sheet-name references in formulas, defined
+        # names, charts, hyperlinks, etc. Also reject dynamic INDIRECT formulas.
+        for info in archive.infolist():
+            if not info.filename.lower().endswith((".xml", ".rels", ".vml")):
+                continue
+            content = patched if info.filename == "xl/workbook.xml" else archive.read(info)
+            decoded = html.unescape(content.decode("utf-8-sig")).casefold()
+            for old in changes:
+                if old.casefold() in decoded or old.replace("'", "''").casefold() in decoded:
+                    raise RuntimeError(f"Sayfa adi referansi bulundu ({info.filename}): {old}. Manuel kontrol gerekli.")
+            if re.search(r"\bindirect\s*\(", decoded):
+                raise RuntimeError(f"Dinamik INDIRECT referansi bulundu: {source.name}. Manuel kontrol gerekli.")
+        with ZipFile(destination, "w") as repaired:
+            repaired.comment = archive.comment
+            for info in archive.infolist():
+                repaired.writestr(info, patched if info.filename == "xl/workbook.xml" else archive.read(info))
+    expected = [changes.get(name, name) for name in names]
+    if validate_xlsx(destination) != expected:
+        raise RuntimeError(f"Duzeltilmis sayfa adlari dogrulanamadi: {source.name}")
+    for old, new in changes.items():
+        print(f"[FIX] {source.name}: {old!r} -> {new!r}")
+    return destination
 
 
 def sanitize_sheet_name(name: str) -> str:
@@ -240,11 +348,11 @@ def make_unique_sheet_name(name: str, used_names: set) -> str:
     base = sanitize_sheet_name(name)
     sheet_name = base
     counter = 1
-    while sheet_name in used_names:
+    while sheet_name.casefold() in used_names:
         suffix = f"_{counter}"
         sheet_name = sanitize_sheet_name(base[: 31 - len(suffix)] + suffix)
         counter += 1
-    used_names.add(sheet_name)
+    used_names.add(sheet_name.casefold())
     return sheet_name
 
 
@@ -283,9 +391,6 @@ def copy_sheet(source_ws, combined_wb, sheet_name: str, used_names: set):
 
 def consolidate_with_excel_com(downloaded_files: list[Path]) -> Path:
     output_file = DOWNLOAD_DIR / COMBINED_FILE_NAME
-    if output_file.exists():
-        output_file.unlink()
-
     excel = make_excel_app()
     excel.DisplayAlerts = False
     excel.AskToUpdateLinks = False
@@ -299,44 +404,45 @@ def consolidate_with_excel_com(downloaded_files: list[Path]) -> Path:
         temporary_ws = combined_wb.Worksheets(1)
 
         used_sheet_names = set()
-        # Excel inserts copied sheets before the temporary sheet in this workbook;
-        # iterating in reverse preserves the user-facing report order.
-        for file_path in reversed(downloaded_files):
-            print(f"Birlestiriliyor: {file_path.name}")
-            try:
+        # Keep original report names for the consolidated workbook.
+        # Work on local temporary files, never alter the downloaded originals.
+        with tempfile.TemporaryDirectory(prefix="bddk_excel_") as local_dir:
+            local_dir = Path(local_dir)
+            for index, file_path in enumerate(reversed(downloaded_files)):
+                print(f"Birlestiriliyor: {file_path.name}")
+                local_path = prepare_source_xlsx(file_path, local_dir / f"source_{index}.xlsx")
                 source_wb = excel.Workbooks.Open(
-                    str(file_path.resolve()),
+                    str(local_path.resolve()),
                     UpdateLinks=0,
                     ReadOnly=True,
                     IgnoreReadOnlyRecommended=True,
                     Local=True,
+                    CorruptLoad=0,
                 )
-            except pywintypes.com_error as exc:
-                print(f"[WARNING] Normal acilis basarisiz: {file_path.name} - {exc}")
-                print(f"[WARNING] Onarim modunda aciliyor: {file_path.name}")
-                source_wb = excel.Workbooks.Open(
-                    str(file_path.resolve()),
-                    UpdateLinks=0,
-                    ReadOnly=True,
-                    IgnoreReadOnlyRecommended=True,
-                    Local=True,
-                    CorruptLoad=1,
-                )
-                print(f"[WARNING] Onarim modunda acildi: {file_path.name}. "
-                      "Veri butunlugunu kontrol edin.")
-            try:
-                for source_ws in source_wb.Worksheets:
-                    copy_sheet(source_ws, combined_wb, file_path.stem, used_sheet_names)
-            finally:
-                source_wb.Close(SaveChanges=False)
+                try:
+                    for source_ws in source_wb.Worksheets:
+                        copy_sheet(source_ws, combined_wb, file_path.stem, used_sheet_names)
+                finally:
+                    source_wb.Close(SaveChanges=False)
 
-        if combined_wb.Worksheets.Count <= 1:
-            raise RuntimeError("Birlestirilecek sayfa bulunamadi.")
-        temporary_ws.Delete()
+            if combined_wb.Worksheets.Count <= 1:
+                raise RuntimeError("Birlestirilecek sayfa bulunamadi.")
+            temporary_ws.Delete()
+            local_output = local_dir / "consolidated.xlsx"
+            combined_wb.SaveAs(str(local_output), FileFormat=51)
+            combined_wb.Close(SaveChanges=False)
+            combined_wb = None
+            validate_xlsx(local_output)
+            # Stage on the destination volume before replacing the old report.
+            with tempfile.TemporaryDirectory(prefix=".bddk_stage_", dir=DOWNLOAD_DIR) as stage_dir:
+                staged = Path(stage_dir) / output_file.name
+                shutil.copy2(local_output, staged)
+                validate_xlsx(staged)
+                try:
+                    os.replace(staged, output_file)
+                except PermissionError as exc:
+                    raise RuntimeError(f"{output_file.name} Excel'de acik olabilir. Once kapatin.") from exc
 
-        combined_wb.SaveAs(str(output_file.resolve()), FileFormat=51)
-        combined_wb.Close(SaveChanges=False)
-        combined_wb = None
         print(f"Tek Excel dosyasi olusturuldu: {output_file.resolve()}")
         return output_file
     finally:
