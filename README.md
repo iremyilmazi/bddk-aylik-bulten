@@ -1,0 +1,1 @@
+# bddk-aylik-bulten
