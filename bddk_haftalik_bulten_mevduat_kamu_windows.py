@@ -215,56 +215,64 @@ def turkey_now():
 
 
 def parse_publication_calendar(rows):
-    """Return {(report year, week): scheduled publication time in Turkey}."""
+    """Parse both HTML table rows and visible page text."""
     schedule = {}
+    pattern = re.compile(
+        r"Haftal[ıiİI]k\s+Bankac[ıiİI]l[ıiİI]k\s+Sekt[oö]r[uü]\s+Verileri\s+"
+        r"(\d{1,2})\.?\s*Hafta\s+(\d{4})\s+"
+        r"(\d{1,2}[./]\d{1,2}[./]\d{4})\s+(\d{1,2}[:.]\d{2})",
+        re.I,
+    )
     for row in rows:
         normalized = " ".join(row.split())
-        if not re.search(r"Haftalık Bankacılık Sektörü Verileri", normalized, re.I):
-            continue
-        match = re.search(
-            r"(\d{1,2})\.\s*Hafta\s+(\d{4})\s+"
-            r"(\d{2}\.\d{2}\.\d{4})\s+(\d{2}:\d{2})",
-            normalized, re.I,
-        )
-        if not match:
-            continue
-        week, year = int(match[1]), int(match[2])
-        if not 1 <= week <= 53:
-            continue
-        published = datetime.strptime(
-            f"{match[3]} {match[4]}", "%d.%m.%Y %H:%M"
-        ).replace(tzinfo=TURKEY_TZ)
-        key = (year, week)
-        # If a revised calendar and an older entry coexist, use the later time.
-        schedule[key] = max(schedule.get(key, published), published)
+        for match in pattern.finditer(normalized):
+            week, year = int(match[1]), int(match[2])
+            if not 1 <= week <= 53:
+                continue
+            try:
+                published = datetime.strptime(
+                    f"{match[3].replace('/', '.')} {match[4].replace('.', ':')}",
+                    "%d.%m.%Y %H:%M",
+                ).replace(tzinfo=TURKEY_TZ)
+            except ValueError:
+                continue
+            key = (year, week)
+            schedule[key] = max(schedule.get(key, published), published)
     return schedule
 
 
 def load_publication_calendar(driver):
+    """Calendar is optional; the live bulletin is the safe fallback."""
     runtime = deps()
-    driver.get(CALENDAR_URL)
     def read_schedule(current_driver):
         rows = current_driver.find_elements(runtime["By"].CSS_SELECTOR, "tr")
-        return parse_publication_calendar(
-            row.get_attribute("textContent") or "" for row in rows
-        ) or False
+        texts = [row.get_attribute("textContent") or "" for row in rows]
+        bodies = current_driver.find_elements(runtime["By"].TAG_NAME, "body")
+        texts.extend(body.get_attribute("innerText") or "" for body in bodies)
+        schedule = parse_publication_calendar(texts)
+        now = turkey_now()
+        eligible = [published for published in schedule.values() if published <= now]
+        if eligible and now - max(eligible) <= timedelta(days=21):
+            return schedule
+        return False
+
     try:
-        schedule = runtime["WebDriverWait"](driver, 25).until(read_schedule)
-    except Exception as exc:
-        raise RuntimeError(
-            "BDDK resmi yayim takvimi okunamadi. Yanlis hafta secmemek icin "
-            "islem durduruldu; mevcut rapor korundu."
-        ) from exc
-    now = turkey_now()
-    eligible = [published for published in schedule.values() if published <= now]
-    if not eligible or now - max(eligible) > timedelta(days=21):
-        raise RuntimeError("BDDK yayim takvimi guncel degil veya uygun hafta yok.")
-    print(f"BDDK yayim takvimi okundu: {len(schedule)} haftalik kayit.")
-    return schedule
+        driver.set_page_load_timeout(20)
+        for url in (CALENDAR_URL, "https://www.bddk.gov.tr/Veri/Detay/71"):
+            try:
+                driver.get(url)
+                schedule = runtime["WebDriverWait"](driver, 10).until(read_schedule)
+                print(f"BDDK yayim takvimi okundu: {len(schedule)} haftalik kayit.")
+                return schedule
+            except Exception as exc:
+                print(f"[WARNING] Takvim okunamadi ({url}): {type(exc).__name__}")
+    finally:
+        driver.set_page_load_timeout(60)
+    print("[WARNING] Takvim kullanilamiyor. Varsayilan canli bulten tarihi esas alinacak.")
+    return {}
 
 
 def period_calendar_key(label, year, report_date):
-    # Prefer BDDK's explicit week label; ISO week is a fallback only.
     explicit = re.search(r"(?<!\d)(\d{1,2})\.?\s*Hafta\b", label, re.I)
     if explicit:
         return year, int(explicit[1])
@@ -272,15 +280,16 @@ def period_calendar_key(label, year, report_date):
     return iso[0], iso[1]
 
 
-def select_latest_period(driver, schedule, before_date=None):
+def select_latest_period(driver, schedule=None, before_date=None, published_ceiling=None):
     runtime = deps()
     now = turkey_now()
-    eligible = {key: published for key, published in schedule.items() if published <= now}
+    schedule = schedule or {}
+    if not schedule and published_ceiling is None:
+        raise RuntimeError("Yayim takvimi veya dogrulanmis canli bulten tarihi gerekli.")
     year_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Yil"))
     years = sorted({int(opt.text.strip()) for opt in year_select.options
                     if opt.text.strip().isdigit()}, reverse=True)
-    # Include the previous year, especially before the first January release.
-    years = [year for year in years if year >= now.year - 1 and year <= now.year]
+    years = [year for year in years if now.year - 1 <= year <= now.year]
     for year in years:
         year_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Yil"))
         if year_select.first_selected_option.text.strip() != str(year):
@@ -301,21 +310,23 @@ def select_latest_period(driver, schedule, before_date=None):
                 continue
             if before_date is not None and report_date >= before_date:
                 continue
-            key = period_calendar_key(label, year, report_date)
-            published = eligible.get(key)
-            if published is None or published.date() < report_date:
+            if published_ceiling is not None and report_date > published_ceiling:
                 continue
-            # Prevent accidental use of a stale or mismatched year/week label.
-            if published.date() - report_date > timedelta(days=21):
+            key = period_calendar_key(label, year, report_date)
+            published = schedule.get(key)
+            if published is not None:
+                if published > now or not timedelta(0) <= published.date() - report_date <= timedelta(days=21):
+                    continue
+            elif published_ceiling is None:
                 continue
             candidates.append((report_date, index, label, published, key))
         if candidates:
             report_date, index, label, published, key = max(candidates, key=lambda item: item[0])
             periods.select_by_index(index)
-            print(f"Yayim takvimine gore secildi: {key[0]} / {key[1]}. hafta "
-                  f"({report_date}); yayim: {published:%d.%m.%Y %H:%M} TSİ")
+            evidence = f"takvim: {published:%d.%m.%Y %H:%M} TSI" if published else "canli bulten tarihi"
+            print(f"Donem secildi: {key[0]} / {key[1]}. hafta ({report_date}); {evidence}")
             return year, index, label, report_date
-    raise RuntimeError("Resmi takvime gore uygun ve eslesen yayinlanmis donem bulunamadi.")
+    raise RuntimeError("Dogrulanabilir yayinlanmis donem bulunamadi.")
 
 
 def select_taraf_mevduat_kamu(wait):
@@ -416,21 +427,89 @@ def get_visible_heading_text(wait):
     return heading.text.strip()
 
 
+def visible_report_snapshot(driver):
+    """Require a visible report heading and actual nonzero numeric table data."""
+    return driver.execute_script(r"""
+        const visible = e => e.getClientRects().length > 0 &&
+            getComputedStyle(e).visibility !== 'hidden';
+        const headings = [...document.querySelectorAll('h5')].filter(e =>
+            visible(e) && /Tarih\s*:/i.test(e.innerText) && /Birim\s*:/i.test(e.innerText));
+        if (headings.length !== 1) return null;
+        const number = /^[-+]?\d[\d.,\s]*%?$/;
+        const reports = [];
+        for (const table of document.querySelectorAll('table')) {
+            if (!visible(table)) continue;
+            const rows = [];
+            for (const row of table.rows) {
+                if (!visible(row)) continue;
+                const cells = [...row.cells].filter(e => visible(e) && e.tagName === 'TD');
+                const values = cells.map(e => e.innerText.trim());
+                if (values.length < 2) continue;
+                const labels = values.some(v => /[A-Za-zÇĞİÖŞÜçğıöşü]/.test(v));
+                const nums = values.slice(1).filter(v => number.test(v));
+                if (labels && nums.length && nums.some(v => /[1-9]/.test(v))) {
+                    rows.push(values.join('|'));
+                }
+            }
+            if (rows.length >= 2) reports.push(rows.join('\n'));
+        }
+        if (!reports.length) return null;
+        return [headings[0].innerText.trim(), reports.sort((a,b) => b.length-a.length)[0]];
+    """)
+
+
+def read_default_published_date(wait):
+    """Use only the initial BDDK report, before changing any period filter."""
+    def check(driver):
+        snapshot = visible_report_snapshot(driver)
+        if not snapshot:
+            return False
+        reported = parse_heading_date(snapshot[0])
+        now = turkey_now()
+        if reported and timedelta(0) <= now.date() - reported <= timedelta(days=35):
+            return reported
+        return False
+    try:
+        published = wait.until(check)
+        print(f"Canli bulten varsayilan veri tarihi: {published:%d.%m.%Y}")
+        return published
+    except Exception as exc:
+        raise RuntimeError("Takvim yok ve varsayilan bulten verisi dogrulanamadi. Eski rapor korundu.") from exc
+
+
 def show_selected_and_reported_period(wait, selected_label: str, expected_date):
     if expected_date is None:
         raise RuntimeError(f"Secilen tarih okunamadi: {selected_label}")
     click_getir(wait)
     time.sleep(2)
-    deadline = time.monotonic() + 15
-    while True:
-        heading_text = get_visible_heading_text(wait)
-        reported_date = parse_heading_date(heading_text)
-        if reported_date == expected_date or time.monotonic() >= deadline:
-            break
+    deadline = time.monotonic() + 20
+    previous = None
+    heading_text, reported_date = "", None
+    while time.monotonic() < deadline:
+        snapshot = visible_report_snapshot(wait._driver)
+        if snapshot:
+            heading_text = snapshot[0]
+            reported_date = parse_heading_date(heading_text)
+            if reported_date == expected_date and snapshot == previous:
+                print(f"Secilen donem: {selected_label}")
+                print(f"Ekrandaki tarih: {heading_text}; tablo dolu.")
+                return True, heading_text, reported_date
+        previous = snapshot
         time.sleep(1)
-    print(f"Secilen donem: {selected_label}")
-    print(f"Ekrandaki tarih: {heading_text}")
-    return reported_date == expected_date, heading_text, reported_date
+    print(f"[WARNING] Veri dogrulanamadi: {selected_label}; ekran: {heading_text}")
+    return False, heading_text, reported_date
+
+
+def cleanup_previous_outputs(download_dir: Path):
+    """Compatibility hook for the old fast launcher.
+
+    It must not continue with unverified dates or delete the prior report.
+    The existing launcher catches this and runs the guarded Selenium path.
+    """
+    raise RuntimeError(
+        "V3.2: Eski Fast path devre disi. Guvenli Selenium yoluna gecin; "
+        "onceki rapor silinmedi."
+    )
 
 
 def is_final_download_file(path: Path) -> bool:
@@ -869,10 +948,14 @@ def run_downloads(local_dir: Path):
         except Exception:
             pass
 
+        published_ceiling = None
+        if not schedule:
+            published_ceiling = read_default_published_date(wait)
         before_date = None
         for attempt in range(4):
             selected_year, selected_idx, selected_text, selected_date = select_latest_period(
-                driver, schedule, before_date=before_date
+                driver, schedule, before_date=before_date,
+                published_ceiling=published_ceiling,
             )
             select_taraf_mevduat_kamu(wait)
             print("Taraf secildi: Mevduat-Kamu")
@@ -885,7 +968,7 @@ def run_downloads(local_dir: Path):
             if matched:
                 break
             before_date = selected_date
-            print(f"[WARNING] Takvimde yayim zamani gelmis ancak veri tarihi uyusmuyor: {selected_label}. Onceki hafta deneniyor.")
+            print(f"[WARNING] Veri dogrulanamadi: {selected_label}. Onceki hafta deneniyor.")
         else:
             raise RuntimeError("Son 4 uygun haftada veri tarihi dogrulanamadi. Eski rapor korundu.")
 
