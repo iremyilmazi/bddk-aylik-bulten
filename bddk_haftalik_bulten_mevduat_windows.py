@@ -5,18 +5,9 @@ Selenium ile BDDK haftalik bulten indirmelerini yapar ve Excel COM ile
 calisma kitaplarini formatlarini koruyarak tek XLSX dosyasinda birlestirir.
 """
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
 from pathlib import Path
 import argparse
-import csv
-import html
-import io
-import os
-import shutil
-import tempfile
-import xml.etree.ElementTree as ET
-from contextlib import contextmanager
-from zipfile import ZipFile, BadZipFile
 import re
 import sys
 import time
@@ -181,7 +172,7 @@ def parse_donem_to_date(donem_text: str, year: int):
     match = re.search(r"([A-Za-zÇĞİÖŞÜçğıöşü]+)/\s*(\d{1,2})", donem_text)
     if not match:
         return None
-    month_num = MONTHS_TR.get(match.group(1).strip().lower().replace("\u0307", ""))
+    month_num = MONTHS_TR.get(match.group(1).strip().lower())
     if not month_num:
         return None
     try:
@@ -197,7 +188,7 @@ def parse_heading_date(heading_text: str):
     )
     if not match:
         return None
-    month_num = MONTHS_TR.get(match.group(2).strip().lower().replace("\u0307", ""))
+    month_num = MONTHS_TR.get(match.group(2).strip().lower())
     if not month_num:
         return None
     try:
@@ -206,127 +197,39 @@ def parse_heading_date(heading_text: str):
         return None
 
 
-CALENDAR_URL = "https://www.bddk.org.tr/Veri/Detay/71"
-TURKEY_TZ = timezone(timedelta(hours=3))
+def select_latest_period(driver):
+    runtime = deps()
+    yil_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Yil"))
+    yil_options = [
+        opt.text.strip()
+        for opt in yil_select.options
+        if opt.text.strip().isdigit()
+    ]
+    if not yil_options:
+        raise RuntimeError("Yil secenekleri okunamadi.")
 
+    selected_year_text = max(yil_options, key=lambda text: int(text))
+    yil_select.select_by_visible_text(selected_year_text)
+    print(f"Yil secildi: {selected_year_text}")
+    time.sleep(2)
 
-def turkey_now():
-    return datetime.now(TURKEY_TZ)
+    donem_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Donem"))
+    donem_options = [opt.text.strip() for opt in donem_select.options if opt.text.strip()]
+    if not donem_options:
+        raise RuntimeError("Donem secenekleri okunamadi.")
 
+    selected_idx = 0
+    selected_text = donem_options[selected_idx]
+    donem_select.select_by_index(selected_idx)
+    print(f"Donem secildi: {selected_text}")
 
-def parse_publication_calendar(rows):
-    """Parse both HTML table rows and visible page text."""
-    schedule = {}
-    pattern = re.compile(
-        r"Haftal[ıiİI]k\s+Bankac[ıiİI]l[ıiİI]k\s+Sekt[oö]r[uü]\s+Verileri\s+"
-        r"(\d{1,2})\.?\s*Hafta\s+(\d{4})\s+"
-        r"(\d{1,2}[./]\d{1,2}[./]\d{4})\s+(\d{1,2}[:.]\d{2})",
-        re.I,
+    selected_year = int(selected_year_text)
+    return (
+        selected_year,
+        selected_idx,
+        selected_text,
+        parse_donem_to_date(selected_text, selected_year),
     )
-    for row in rows:
-        normalized = " ".join(row.split())
-        for match in pattern.finditer(normalized):
-            week, year = int(match[1]), int(match[2])
-            if not 1 <= week <= 53:
-                continue
-            try:
-                published = datetime.strptime(
-                    f"{match[3].replace('/', '.')} {match[4].replace('.', ':')}",
-                    "%d.%m.%Y %H:%M",
-                ).replace(tzinfo=TURKEY_TZ)
-            except ValueError:
-                continue
-            key = (year, week)
-            schedule[key] = max(schedule.get(key, published), published)
-    return schedule
-
-
-def load_publication_calendar(driver):
-    """Calendar is optional; the live bulletin is the safe fallback."""
-    runtime = deps()
-    def read_schedule(current_driver):
-        rows = current_driver.find_elements(runtime["By"].CSS_SELECTOR, "tr")
-        texts = [row.get_attribute("textContent") or "" for row in rows]
-        bodies = current_driver.find_elements(runtime["By"].TAG_NAME, "body")
-        texts.extend(body.get_attribute("innerText") or "" for body in bodies)
-        schedule = parse_publication_calendar(texts)
-        now = turkey_now()
-        eligible = [published for published in schedule.values() if published <= now]
-        if eligible and now - max(eligible) <= timedelta(days=21):
-            return schedule
-        return False
-
-    try:
-        driver.set_page_load_timeout(20)
-        for url in (CALENDAR_URL, "https://www.bddk.gov.tr/Veri/Detay/71"):
-            try:
-                driver.get(url)
-                schedule = runtime["WebDriverWait"](driver, 10).until(read_schedule)
-                print(f"BDDK yayim takvimi okundu: {len(schedule)} haftalik kayit.")
-                return schedule
-            except Exception as exc:
-                print(f"[WARNING] Takvim okunamadi ({url}): {type(exc).__name__}")
-    finally:
-        driver.set_page_load_timeout(60)
-    print("[WARNING] Takvim kullanilamiyor. Varsayilan canli bulten tarihi esas alinacak.")
-    return {}
-
-
-def period_calendar_key(label, year, report_date):
-    explicit = re.search(r"(?<!\d)(\d{1,2})\.?\s*Hafta\b", label, re.I)
-    if explicit:
-        return year, int(explicit[1])
-    iso = report_date.isocalendar()
-    return iso[0], iso[1]
-
-
-def select_latest_period(driver, schedule=None, before_date=None, published_ceiling=None):
-    runtime = deps()
-    now = turkey_now()
-    schedule = schedule or {}
-    if not schedule and published_ceiling is None:
-        raise RuntimeError("Yayim takvimi veya dogrulanmis canli bulten tarihi gerekli.")
-    year_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Yil"))
-    years = sorted({int(opt.text.strip()) for opt in year_select.options
-                    if opt.text.strip().isdigit()}, reverse=True)
-    years = [year for year in years if now.year - 1 <= year <= now.year]
-    for year in years:
-        year_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Yil"))
-        if year_select.first_selected_option.text.strip() != str(year):
-            old_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Donem"))
-            old_options = [(opt.text, opt.get_attribute("value")) for opt in old_select.options]
-            year_select.select_by_visible_text(str(year))
-            def refreshed(d):
-                current = runtime["Select"](d.find_element(runtime["By"].ID, "Donem"))
-                options = [(opt.text, opt.get_attribute("value")) for opt in current.options]
-                return options and options != old_options
-            runtime["WebDriverWait"](driver, 20).until(refreshed)
-        periods = runtime["Select"](driver.find_element(runtime["By"].ID, "Donem"))
-        candidates = []
-        for index, option in enumerate(periods.options):
-            label = option.text.strip()
-            report_date = parse_donem_to_date(label, year)
-            if report_date is None or report_date > now.date():
-                continue
-            if before_date is not None and report_date >= before_date:
-                continue
-            if published_ceiling is not None and report_date > published_ceiling:
-                continue
-            key = period_calendar_key(label, year, report_date)
-            published = schedule.get(key)
-            if published is not None:
-                if published > now or not timedelta(0) <= published.date() - report_date <= timedelta(days=21):
-                    continue
-            elif published_ceiling is None:
-                continue
-            candidates.append((report_date, index, label, published, key))
-        if candidates:
-            report_date, index, label, published, key = max(candidates, key=lambda item: item[0])
-            periods.select_by_index(index)
-            evidence = f"takvim: {published:%d.%m.%Y %H:%M} TSI" if published else "canli bulten tarihi"
-            print(f"Donem secildi: {key[0]} / {key[1]}. hafta ({report_date}); {evidence}")
-            return year, index, label, report_date
-    raise RuntimeError("Dogrulanabilir yayinlanmis donem bulunamadi.")
 
 
 def select_taraf_mevduat(wait):
@@ -371,16 +274,19 @@ def select_currency(wait, currency: str, attempts: int = 5):
             para_select = runtime["Select"](get_para_select(wait))
             options = [option.text.strip() for option in para_select.options]
 
-            def normalized(label):
-                return " ".join(label.strip().casefold().replace("\u0307", "").split())
-            aliases = {normalized(candidate) for candidate in target_candidates}
-            matches = [option.text for option in para_select.options if normalized(option.text) in aliases]
-            if len(matches) == 1:
-                para_select.select_by_visible_text(matches[0])
-                time.sleep(1)
-                return matches[0]
-            if len(matches) > 1:
-                raise RuntimeError(f"Birden fazla para birimi eslesmesi: {currency}: {matches}")
+            for candidate in target_candidates:
+                for option in para_select.options:
+                    if option.text.strip().lower() == candidate.lower():
+                        para_select.select_by_visible_text(option.text)
+                        time.sleep(1)
+                        return option.text
+
+            for candidate in target_candidates:
+                for option in para_select.options:
+                    if candidate.lower() in option.text.strip().lower():
+                        para_select.select_by_visible_text(option.text)
+                        time.sleep(1)
+                        return option.text
 
             raise RuntimeError(
                 f"Para birimi bulunamadi. Istenen: {currency}, Mevcut: {options}"
@@ -422,332 +328,91 @@ def get_visible_heading_text(wait):
     return heading.text.strip()
 
 
-def visible_report_snapshot(driver):
-    """Require a visible report heading and actual nonzero numeric table data."""
-    return driver.execute_script(r"""
-        const visible = e => e.getClientRects().length > 0 &&
-            getComputedStyle(e).visibility !== 'hidden';
-        const headings = [...document.querySelectorAll('h5')].filter(e =>
-            visible(e) && /Tarih\s*:/i.test(e.innerText) && /Birim\s*:/i.test(e.innerText));
-        if (headings.length !== 1) return null;
-        const number = /^[-+]?\d[\d.,\s]*%?$/;
-        const reports = [];
-        for (const table of document.querySelectorAll('table')) {
-            if (!visible(table)) continue;
-            const rows = [];
-            for (const row of table.rows) {
-                if (!visible(row)) continue;
-                const cells = [...row.cells].filter(e => visible(e) && e.tagName === 'TD');
-                const values = cells.map(e => e.innerText.trim());
-                if (values.length < 2) continue;
-                const labels = values.some(v => /[A-Za-zÇĞİÖŞÜçğıöşü]/.test(v));
-                const nums = values.slice(1).filter(v => number.test(v));
-                if (labels && nums.length && nums.some(v => /[1-9]/.test(v))) {
-                    rows.push(values.join('|'));
-                }
-            }
-            if (rows.length >= 2) reports.push(rows.join('\n'));
-        }
-        if (!reports.length) return null;
-        return [headings[0].innerText.trim(), reports.sort((a,b) => b.length-a.length)[0]];
-    """)
-
-
-def read_default_published_date(wait):
-    """Use only the initial BDDK report, before changing any period filter."""
-    def check(driver):
-        snapshot = visible_report_snapshot(driver)
-        if not snapshot:
-            return False
-        reported = parse_heading_date(snapshot[0])
-        now = turkey_now()
-        if reported and timedelta(0) <= now.date() - reported <= timedelta(days=35):
-            return reported
-        return False
-    try:
-        published = wait.until(check)
-        print(f"Canli bulten varsayilan veri tarihi: {published:%d.%m.%Y}")
-        return published
-    except Exception as exc:
-        raise RuntimeError("Takvim yok ve varsayilan bulten verisi dogrulanamadi. Eski rapor korundu.") from exc
-
-
 def show_selected_and_reported_period(wait, selected_label: str, expected_date):
-    if expected_date is None:
-        raise RuntimeError(f"Secilen tarih okunamadi: {selected_label}")
     click_getir(wait)
     time.sleep(2)
-    deadline = time.monotonic() + 20
-    previous = None
-    heading_text, reported_date = "", None
-    while time.monotonic() < deadline:
-        snapshot = visible_report_snapshot(wait._driver)
-        if snapshot:
-            heading_text = snapshot[0]
-            reported_date = parse_heading_date(heading_text)
-            if reported_date == expected_date and snapshot == previous:
-                print(f"Secilen donem: {selected_label}")
-                print(f"Ekrandaki tarih: {heading_text}; tablo dolu.")
-                return True, heading_text, reported_date
-        previous = snapshot
-        time.sleep(1)
-    print(f"[WARNING] Veri dogrulanamadi: {selected_label}; ekran: {heading_text}")
-    return False, heading_text, reported_date
+    heading_text = get_visible_heading_text(wait)
+    reported_date = parse_heading_date(heading_text)
 
-
-def cleanup_previous_outputs(download_dir: Path):
-    """Compatibility hook for the old fast launcher.
-
-    It must not continue with unverified dates or delete the prior report.
-    The existing launcher catches this and runs the guarded Selenium path.
-    """
-    raise RuntimeError(
-        "V3.2: Eski Fast path devre disi. Guvenli Selenium yoluna gecin; "
-        "onceki rapor silinmedi."
-    )
+    print(f"Secilen donem: {selected_label}")
+    print(f"Ekrandaki tarih: {heading_text}")
+    if expected_date and reported_date and reported_date != expected_date:
+        return False, heading_text, reported_date
+    return True, heading_text, reported_date
 
 
 def is_final_download_file(path: Path) -> bool:
     lower_name = path.name.lower()
     if lower_name.endswith(".crdownload") or lower_name.endswith(".tmp"):
         return False
-    return lower_name.endswith((".xls", ".xlsx", ".csv", ".html", ".htm"))
+    return lower_name.endswith((".xls", ".xlsx", ".csv"))
 
 
 def wait_new_download(download_dir: Path, before_files: set, timeout: int = 120) -> Path:
-    deadline = time.monotonic() + timeout
-    previous = None
-    stable = 0
-    last_error = None
-    while time.monotonic() < deadline:
-        new = [p for p in download_dir.iterdir() if p not in before_files and p.is_file()]
-        partial = any(p.name.lower().endswith((".crdownload", ".tmp", ".part", ".download")) for p in new)
-        candidates = [p for p in new if is_final_download_file(p)]
-        if len(candidates) > 1:
-            raise RuntimeError("Tek tiklamada birden fazla yeni rapor indi.")
-        if len(candidates) == 1 and not partial:
-            candidate = candidates[0]
-            try:
-                stat = candidate.stat()
-                signature = (candidate, stat.st_size, stat.st_mtime_ns)
-                stable = stable + 1 if signature == previous else 0
-                previous = signature
-                if stable >= 2:
-                    classify_download(candidate)
-                    return candidate
-            except (OSError, RuntimeError, ValueError, csv.Error) as exc:
-                last_error = exc
-        else:
-            previous, stable = None, 0
+    end_time = time.time() + timeout
+    while time.time() < end_time:
+        current_files = set(download_dir.glob("*"))
+        new_files = [
+            path
+            for path in current_files - before_files
+            if path.is_file() and is_final_download_file(path)
+        ]
+        if new_files:
+            newest = max(new_files, key=lambda path: path.stat().st_mtime)
+            first_size = newest.stat().st_size
+            time.sleep(1)
+            if first_size == newest.stat().st_size:
+                return newest
         time.sleep(1)
-    raise TimeoutError(f"Tam ve gecerli rapor beklenen surede inmedi. Son hata: {last_error}")
+    raise TimeoutError("Yeni Excel dosyasi beklenen surede inmedi.")
 
 
-def publish_downloads(local_dir: Path, download_dir: Path, downloaded_files: list):
-    # All 12 sources are already downloaded and validated. Mark any interrupted
-    # publication so --combine-existing cannot silently mix different weeks.
-    marker = download_dir / ".bddk_sources_incomplete"
-    with tempfile.TemporaryDirectory(prefix=".bddk_sources_", dir=download_dir) as stage:
-        stage = Path(stage)
-        for _, _, filename in downloaded_files:
-            shutil.copy2(local_dir / filename, stage / filename)
-            classify_download(stage / filename)
-        marker.write_text("Kaynak dosya aktarimi tamamlanmadi. Normal indirmeyi tekrar calistirin.", encoding="utf-8")
-        for _, _, filename in downloaded_files:
-            target = download_dir / filename
-            os.replace(stage / filename, target)
-            for old in download_dir.iterdir():
-                if old.is_file() and old != target and old.stem == target.stem and old.suffix.lower() in {".xls", ".xlsx", ".csv", ".html", ".htm"}:
-                    old.unlink()
-        marker.unlink()
+def cleanup_previous_outputs(download_dir: Path):
+    expected_stems = set(OUTPUT_NAMES.values())
+    suffixes = {".xls", ".xlsx", ".csv", ".html", ".htm"}
+    for path in download_dir.iterdir():
+        if path.is_file() and path.stem in expected_stems and path.suffix.lower() in suffixes:
+            try:
+                path.unlink()
+            except Exception as error:
+                print(f"Eski dosya silinemedi: {path.name} ({error})")
+
+    combined = download_dir / COMBINED_FILE_NAME
+    if combined.exists():
+        try:
+            combined.unlink()
+        except PermissionError as error:
+            raise RuntimeError(
+                f"'{COMBINED_FILE_NAME}' acik olabilir. Excel'de kapatip tekrar deneyin."
+            ) from error
 
 
 def safe_rename(src: Path, dst_base_name: str) -> Path:
     extension = src.suffix or ".xlsx"
     dst = src.with_name(f"{dst_base_name}{extension}")
-    if src == dst:
-        return src
-    if dst.exists():
-        raise RuntimeError(f"Ayni rapor adi ikinci kez indirildi: {dst.name}")
+    counter = 1
+    while dst.exists():
+        dst = src.with_name(f"{dst_base_name}_{counter}{extension}")
+        counter += 1
     src.rename(dst)
     return dst
 
 
-def xlsx_sheet_names(archive):
-    root = ET.fromstring(archive.read("xl/workbook.xml"))
-    sheets = root.find("{*}sheets")
-    if sheets is None or not len(sheets):
-        raise ValueError("XLSX sayfa listesi bulunamadi.")
-    return [sheet.attrib["name"] for sheet in sheets]
-
-
-def validate_xlsx(path: Path):
-    """Reject incomplete downloads and non-XLSX files before Excel opens them."""
-    try:
-        with ZipFile(path) as archive:
-            for required in ("[Content_Types].xml", "xl/workbook.xml", "xl/_rels/workbook.xml.rels"):
-                archive.getinfo(required)
-            if len(archive.namelist()) != len(set(archive.namelist())):
-                raise ValueError("Tekrarlanan ZIP girdileri var.")
-            bad = archive.testzip()
-            if bad:
-                raise ValueError(f"ZIP CRC hatasi: {bad}")
-            return xlsx_sheet_names(archive)
-    except (BadZipFile, KeyError, ET.ParseError, ValueError, OSError, RuntimeError) as exc:
-        raise RuntimeError(f"Gecersiz/eksik XLSX: {path.name}: {exc}") from exc
-
-
-def source_sheet_name(name: str, used: set) -> str:
-    # Keep a trailing report period (YYYY_MM or YYYY_MM_DD) when shortening.
-    clean = re.sub(r"[\[\]:*?/\\\x00-\x1f]", "_", name).strip(" '") or "Sheet"
-    period = re.search(r"([_ -]\d{4}[_-]\d{1,2}(?:[_-]\d{1,2})?)$", clean)
-    tail = period.group(1) if period else ""
-    head = clean[:-len(tail)] if tail else clean
-    counter = 0
-    while True:
-        suffix = f"_{counter}" if counter else ""
-        candidate = head[:31-len(suffix)-len(tail)].rstrip(" '") + suffix + tail
-        if candidate and candidate.casefold() not in used and candidate.casefold() != "history":
-            used.add(candidate.casefold())
-            return candidate
-        counter += 1
-
-
-def prepare_source_xlsx(source: Path, destination: Path) -> Path:
-    """Repair only workbook sheet-name attributes, preserving all other ZIP parts.
-
-    Never rewrite cell data, styles, cached values or formulas. If a renamed
-    sheet is referenced elsewhere, stop rather than risk broken references.
-    """
-    names = validate_xlsx(source)
-    def valid(name):
-        return (0 < len(name) <= 31 and not re.search(r"[\[\]:*?/\\\x00-\x1f]", name)
-                and not name.startswith("'") and not name.endswith("'")
-                and name.casefold() != "history")
-    used = set()
-    changes = {}
-    pending = []
-    for name in names:
-        if valid(name) and name.casefold() not in used:
-            used.add(name.casefold())
-        else:
-            pending.append(name)
-    if len(set(names)) != len(names):
-        raise RuntimeError(f"Ayni sayfa adi birden fazla kez kullanilmis: {source.name}")
-    for name in pending:
-        changes[name] = source_sheet_name(name, used)
-    if not changes:
-        shutil.copy2(source, destination)
-        return destination
-
-    # Patch only the name attribute in the original XML, preserving namespace
-    # declarations, markup compatibility attributes and all unrelated bytes.
-    tag_pattern = re.compile(rb"<(?:[\w.-]+:)?sheet(?=\s)[^>]*>")
-    attr_pattern = re.compile(rb"(?<![\w:.-])name\s*=\s*(['\"])(.*?)\1", re.DOTALL)
-    with ZipFile(source) as archive:
-        original = archive.read("xl/workbook.xml")
-        seen = []
-        def patch_tag(match):
-            tag = match.group(0)
-            def patch_attr(attr):
-                old = html.unescape(attr.group(2).decode("utf-8"))
-                if old not in changes:
-                    return attr.group(0)
-                seen.append(old)
-                new = html.escape(changes[old], quote=True).encode("utf-8")
-                return attr.group(0)[:attr.start(2)-attr.start()] + new + attr.group(1)
-            return attr_pattern.sub(patch_attr, tag, count=1)
-        patched = tag_pattern.sub(patch_tag, original)
-        if sorted(seen) != sorted(changes):
-            raise RuntimeError(f"Sayfa adi XML duzeltmesi dogrulanamadi: {source.name}")
-        # Fail closed on literal sheet-name references in formulas, defined
-        # names, charts, hyperlinks, etc. Also reject dynamic INDIRECT formulas.
-        for info in archive.infolist():
-            if not info.filename.lower().endswith((".xml", ".rels", ".vml")):
-                continue
-            content = patched if info.filename == "xl/workbook.xml" else archive.read(info)
-            decoded = html.unescape(content.decode("utf-8-sig")).casefold()
-            for old in changes:
-                if old.casefold() in decoded or old.replace("'", "''").casefold() in decoded:
-                    raise RuntimeError(f"Sayfa adi referansi bulundu ({info.filename}): {old}. Manuel kontrol gerekli.")
-            if re.search(r"\bindirect\s*\(", decoded):
-                raise RuntimeError(f"Dinamik INDIRECT referansi bulundu: {source.name}. Manuel kontrol gerekli.")
-        with ZipFile(destination, "w") as repaired:
-            repaired.comment = archive.comment
-            for info in archive.infolist():
-                repaired.writestr(info, patched if info.filename == "xl/workbook.xml" else archive.read(info))
-    expected = [changes.get(name, name) for name in names]
-    if validate_xlsx(destination) != expected:
-        raise RuntimeError(f"Duzeltilmis sayfa adlari dogrulanamadi: {source.name}")
-    for old, new in changes.items():
-        print(f"[FIX] {source.name}: {old!r} -> {new!r}")
-    return destination
-
-
-def classify_download(path: Path) -> str:
-    """Weekly BDDK downloads may be HTML tables with an .xls extension."""
-    if not path.is_file() or path.stat().st_size == 0:
-        raise RuntimeError(f"Bos veya eksik dosya: {path.name}")
-    with path.open("rb") as stream:
-        head = stream.read(65536)
-    if head.startswith(b"PK"):
-        validate_xlsx(path)
-        return "xlsx"
-    if head.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
-        if path.stat().st_size < 512:
-            raise RuntimeError(f"Eksik XLS dosyasi: {path.name}")
-        return "xls"
-    encoding = "utf-16" if head.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
-    sample = head.decode(encoding, errors="replace")
-    if re.search(r"<table(?:\s|>)", sample, re.I):
-        # Read complete HTML to distinguish a data table from an error/login page.
-        text = path.read_bytes().decode(encoding, errors="replace")
-        if not re.search(r"<tr(?:\s|>)", text, re.I) or not re.search(r"<t[dh](?:\s|>)", text, re.I):
-            raise RuntimeError(f"HTML tablo verisi bulunamadi: {path.name}")
-        if not re.search(r"</table\s*>", text, re.I):
-            raise RuntimeError(f"HTML tablo tamamlanmamis: {path.name}")
-        if re.search(r"<form(?:\s|>)|<input[^>]+type\s*=\s*['\"]?password", text, re.I):
-            raise RuntimeError(f"HTML giris/form sayfasi reddedildi: {path.name}")
-        return "html"
-    if path.suffix.lower() == ".csv" and not re.search(r"<\s*(?:html|!doctype|script|body|\?xml)\b", sample, re.I):
-        if b"\x00" not in head or encoding == "utf-16":
-            for delimiter in (";", ",", "\t"):
-                rows = list(csv.reader(io.StringIO(sample), delimiter=delimiter))
-                if sum(len(row) > 1 for row in rows) >= 2:
-                    return "csv"
-    raise RuntimeError(f"Beklenmeyen veya bozuk dosya bicimi: {path.name}")
-
-
-def prepare_weekly_source(source: Path, local_dir: Path, index: int) -> Path:
-    kind = classify_download(source)
-    suffix = ".xls" if kind == "html" else "." + kind
-    destination = local_dir / f"source_{index}{suffix}"
-    if kind == "xlsx":
-        return prepare_source_xlsx(source, destination)
-    shutil.copy2(source, destination)
-    return destination
-
-
-@contextmanager
-def exclusive_run(download_dir: Path):
-    """Do not let simultaneous runs mix files in a shared output folder."""
-    lock = download_dir / ".bddk_weekly.lock"
-    try:
-        lock.mkdir()
-    except FileExistsError as exc:
-        raise RuntimeError(f"Baska calisma var veya eski kilit kalmis: {lock}. Aktif islem yoksa silin.") from exc
-    try:
-        yield
-    finally:
-        lock.rmdir()
-
-
 def sanitize_sheet_name(name: str) -> str:
-    return source_sheet_name(name, set())
+    name = re.sub(r"[\[\]:\*\?/\\]", "_", name).strip() or "Sheet"
+    return name[:31]
 
 
 def make_unique_sheet_name(name: str, used_names: set) -> str:
-    return source_sheet_name(name, used_names)
+    base = sanitize_sheet_name(name)
+    sheet_name = base
+    counter = 1
+    while sheet_name in used_names:
+        suffix = f"_{counter}"
+        sheet_name = sanitize_sheet_name(base[: 31 - len(suffix)] + suffix)
+        counter += 1
+    used_names.add(sheet_name)
+    return sheet_name
 
 
 def make_excel_app():
@@ -794,73 +459,75 @@ def copy_source_sheet_to_combined(source_ws, combined_wb, sheet_name: str, used_
     return copied_ws
 
 
-def consolidate_with_excel_com(download_dir: Path, downloaded_files: list, output_dir: Path = None) -> Path:
-    output_dir = output_dir or download_dir
-    output_combined_file = output_dir / COMBINED_FILE_NAME
-    expected = list(OUTPUT_NAMES)
-    actual = [(bilgi, currency) for bilgi, currency, _ in downloaded_files]
-    if actual != expected or len({filename.casefold() for _, _, filename in downloaded_files}) != len(expected):
-        raise RuntimeError("12 beklenen raporun tam ve sirali listesi gerekli; eksik rapor uretilmeyecek.")
+def consolidate_with_excel_com(download_dir: Path, downloaded_files: list) -> Path:
+    output_combined_file = download_dir / COMBINED_FILE_NAME
+    if output_combined_file.exists():
+        try:
+            output_combined_file.unlink()
+        except PermissionError as error:
+            raise RuntimeError(f"Cikti dosyasi acik olabilir: {output_combined_file}") from error
+
     excel = make_excel_app()
+    excel.DisplayAlerts = False
+    excel.AskToUpdateLinks = False
+    excel.ScreenUpdating = False
     combined_wb = None
+    skipped = []
+
     try:
-        excel.DisplayAlerts = False
-        excel.AskToUpdateLinks = False
-        excel.ScreenUpdating = False
-        excel.EnableEvents = False
-        excel.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
         combined_wb = excel.Workbooks.Add()
         while combined_wb.Worksheets.Count > 1:
             combined_wb.Worksheets(combined_wb.Worksheets.Count).Delete()
         temporary_ws = combined_wb.Worksheets(1)
-        temporary_name = temporary_ws.Name.casefold()
-        used_sheet_names = {temporary_name}
-        copied_count = 0
-        with tempfile.TemporaryDirectory(prefix="bddk_weekly_excel_") as local:
-            local = Path(local)
-            for index, (bilgi, currency, filename) in enumerate(downloaded_files):
-                if Path(filename).name != filename or Path(filename).stem != OUTPUT_NAMES[(bilgi, currency)]:
-                    raise RuntimeError(f"Beklenmeyen rapor adi: {filename}")
-                file_path = download_dir / filename
-                print(f"Birlestiriliyor: {filename}")
-                local_path = prepare_weekly_source(file_path, local, index)
-                try:
-                    source_wb = excel.Workbooks.Open(
-                        str(local_path.resolve()), UpdateLinks=0, ReadOnly=True,
-                        IgnoreReadOnlyRecommended=True, Local=True, CorruptLoad=0,
+
+        used_sheet_names = set()
+        copied_any = False
+        for _bilgi, _currency, filename in downloaded_files:
+            file_path = download_dir / filename
+            if not file_path.exists():
+                skipped.append(filename)
+                print(f"Dosya bulunamadi, atlandi: {filename}")
+                continue
+
+            print(f"Birlestiriliyor: {filename}")
+            try:
+                source_wb = excel.Workbooks.Open(
+                    str(file_path.resolve()),
+                    UpdateLinks=0,
+                    ReadOnly=True,
+                    IgnoreReadOnlyRecommended=True,
+                    Local=True,
+                )
+            except Exception as error:
+                skipped.append(filename)
+                print(f"  -> Acilamadi, atlandi: {error}")
+                continue
+
+            try:
+                for source_ws in source_wb.Worksheets:
+                    copy_source_sheet_to_combined(
+                        source_ws,
+                        combined_wb,
+                        file_path.stem,
+                        used_sheet_names,
                     )
-                except Exception as error:
-                    raise RuntimeError(f"Rapor acilamadi: {filename}. Eski konsolide korundu.") from error
-                try:
-                    if source_wb.Worksheets.Count < 1:
-                        raise RuntimeError(f"Sayfa bulunamadi: {filename}")
-                    for source_ws in source_wb.Worksheets:
-                        if excel.WorksheetFunction.CountA(source_ws.UsedRange) == 0:
-                            raise RuntimeError(f"Bos sayfa: {filename} / {source_ws.Name}")
-                        copy_source_sheet_to_combined(source_ws, combined_wb, file_path.stem, used_sheet_names)
-                        copied_count += 1
-                finally:
-                    source_wb.Close(SaveChanges=False)
-            if copied_count < len(expected) or combined_wb.Worksheets.Count != copied_count + 1:
-                raise RuntimeError("Kopyalanan sayfa sayisi uyumsuz.")
+                    copied_any = True
+            finally:
+                source_wb.Close(SaveChanges=False)
+
+        if not copied_any:
+            raise RuntimeError("Birlestirilecek gecerli Excel dosyasi bulunamadi.")
+        if combined_wb.Worksheets.Count > 1:
             temporary_ws.Delete()
-            expected_names = [ws.Name for ws in combined_wb.Worksheets]
-            local_output = local / "consolidated.xlsx"
-            combined_wb.SaveAs(str(local_output.resolve()), FileFormat=51)
-            combined_wb.Close(SaveChanges=False)
-            combined_wb = None
-            if validate_xlsx(local_output) != expected_names:
-                raise RuntimeError("Cikti sayfalari dogrulanamadi.")
-            with tempfile.TemporaryDirectory(prefix=".bddk_output_", dir=output_dir) as stage:
-                staged = Path(stage) / output_combined_file.name
-                shutil.copy2(local_output, staged)
-                if validate_xlsx(staged) != expected_names:
-                    raise RuntimeError("Aktarilan cikti dogrulanamadi.")
-                try:
-                    os.replace(staged, output_combined_file)
-                except PermissionError as error:
-                    raise RuntimeError(f"Cikti dosyasi acik veya yazma izni yok: {output_combined_file}") from error
+
+        combined_wb.SaveAs(str(output_combined_file.resolve()), FileFormat=51)
+        combined_wb.Close(SaveChanges=False)
+        combined_wb = None
         print(f"\nTek Excel dosyasi olusturuldu: {output_combined_file.resolve()}")
+        if skipped:
+            print("\nAtlanan dosyalar:")
+            for skipped_file in skipped:
+                print(f"  - {skipped_file}")
         return output_combined_file
     finally:
         try:
@@ -869,6 +536,8 @@ def consolidate_with_excel_com(download_dir: Path, downloaded_files: list, outpu
         except Exception:
             pass
         try:
+            excel.ScreenUpdating = True
+            excel.DisplayAlerts = True
             excel.Quit()
         except Exception:
             pass
@@ -888,47 +557,35 @@ def smoke_check():
 
 
 def find_existing_downloads(download_dir: Path):
-    if (download_dir / ".bddk_sources_incomplete").exists():
-        raise RuntimeError("Kaynak aktarimi tamamlanmamis. Normal indirmeyi tekrar calistirin.")
     downloaded_files = []
     for bilgi, currency in OUTPUT_NAMES:
         stem = OUTPUT_NAMES[(bilgi, currency)]
         candidates = [
             download_dir / f"{stem}{suffix}"
-            for suffix in (".xls", ".xlsx", ".csv", ".html", ".htm")
+            for suffix in (".xls", ".xlsx", ".csv")
             if (download_dir / f"{stem}{suffix}").exists()
         ]
         if not candidates:
             raise RuntimeError(f"Mevcut indirme bulunamadi: {stem}")
-        if len(candidates) != 1:
-            raise RuntimeError(f"Birden fazla kaynak bulundu: {stem}. Normal indirmeyi tekrar calistirin.")
-        classify_download(candidates[0])
         downloaded_files.append((bilgi, currency, candidates[0].name))
     return downloaded_files
 
 
 def combine_existing():
     ensure_runtime_folders()
-    with exclusive_run(DOWNLOAD_DIR):
-        downloaded_files = find_existing_downloads(DOWNLOAD_DIR)
-        print("[WARNING] Mevcut dosyalarin donemi web uzerinden dogrulanmaz.")
-        output_file = consolidate_with_excel_com(DOWNLOAD_DIR, downloaded_files)
+    downloaded_files = find_existing_downloads(DOWNLOAD_DIR)
+    output_file = consolidate_with_excel_com(DOWNLOAD_DIR, downloaded_files)
     print(f"Mevcut indirmeler birlestirildi: {output_file.resolve()}")
 
 
 def main():
     ensure_runtime_folders()
-    with exclusive_run(DOWNLOAD_DIR), tempfile.TemporaryDirectory(prefix="bddk_weekly_download_") as local:
-        run_downloads(Path(local))
-
-
-def run_downloads(local_dir: Path):
+    cleanup_previous_outputs(DOWNLOAD_DIR)
     runtime = deps()
-    driver = build_driver(local_dir)
+    driver = build_driver(DOWNLOAD_DIR)
     wait = runtime["WebDriverWait"](driver, 30)
 
     try:
-        schedule = load_publication_calendar(driver)
         driver.get(URL)
         try:
             cookie_btn = runtime["WebDriverWait"](driver, 5).until(
@@ -943,29 +600,35 @@ def run_downloads(local_dir: Path):
         except Exception:
             pass
 
-        published_ceiling = None
-        if not schedule:
-            published_ceiling = read_default_published_date(wait)
-        before_date = None
-        for attempt in range(4):
-            selected_year, selected_idx, selected_text, selected_date = select_latest_period(
-                driver, schedule, before_date=before_date,
-                published_ceiling=published_ceiling,
+        selected_year, selected_idx, selected_text, selected_date = select_latest_period(
+            driver
+        )
+        select_taraf_mevduat(wait)
+        print("Taraf secildi: Mevduat")
+
+        selected_label = f"{selected_year} - {selected_text}"
+        matched, heading_text, _reported_date = show_selected_and_reported_period(
+            wait, selected_label, selected_date
+        )
+        if not matched:
+            fallback_idx = selected_idx + 1
+            donem_select = runtime["Select"](
+                driver.find_element(runtime["By"].ID, "Donem")
             )
-            select_taraf_mevduat(wait)
-            print("Taraf secildi: Mevduat")
-            select_bilgi(wait, BILGI_ITEMS[0])
-            select_currency(wait, "TL")
-            selected_label = f"{selected_year} - {selected_text}"
-            matched, heading_text, _reported_date = show_selected_and_reported_period(
-                wait, selected_label, selected_date
-            )
-            if matched:
-                break
-            before_date = selected_date
-            print(f"[WARNING] Veri dogrulanamadi: {selected_label}. Onceki hafta deneniyor.")
-        else:
-            raise RuntimeError("Son 4 uygun haftada veri tarihi dogrulanamadi. Eski rapor korundu.")
+            if fallback_idx < len(donem_select.options):
+                fallback_text = donem_select.options[fallback_idx].text.strip()
+                donem_select.select_by_index(fallback_idx)
+                print(
+                    "Uyumsuzluk bulundu, bir onceki hafta denendi: "
+                    f"{selected_year} - {fallback_text}"
+                )
+                selected_label = f"{selected_year} - {fallback_text}"
+                selected_date = parse_donem_to_date(fallback_text, selected_year)
+                matched, heading_text, _reported_date = show_selected_and_reported_period(
+                    wait, selected_label, selected_date
+                )
+            else:
+                print("Bir onceki hafta denenecek baska secenek yok.")
 
         downloaded_files = []
         for bilgi in BILGI_ITEMS:
@@ -973,19 +636,19 @@ def run_downloads(local_dir: Path):
                 select_bilgi(wait, bilgi)
                 time.sleep(1)
                 selected_currency = select_currency(wait, currency)
-                before = set(local_dir.glob("*"))
-                matched, heading_text, _ = show_selected_and_reported_period(wait, selected_label, selected_date)
-                if not matched:
-                    raise RuntimeError(f"Donem uyusmazligi: {bilgi} / {currency}")
+                before = set(DOWNLOAD_DIR.glob("*"))
+                click_getir(wait)
+                time.sleep(2)
                 click_excel_download(wait)
-                downloaded = wait_new_download(local_dir, before)
+                downloaded = wait_new_download(DOWNLOAD_DIR, before)
                 renamed = safe_rename(downloaded, OUTPUT_NAMES[(bilgi, currency)])
-                downloaded_files.append((bilgi, currency, renamed.name))
-                print(f"Indirildi: {renamed.name} ({selected_currency})")
+                downloaded_files.append((bilgi, selected_currency, renamed.name))
+                print(f"Indirildi: {renamed.name}")
 
         print("\nIndirme islemleri tamamlandi.")
-        publish_downloads(local_dir, DOWNLOAD_DIR, downloaded_files)
-        output_combined_file = consolidate_with_excel_com(DOWNLOAD_DIR, downloaded_files)
+        output_combined_file = consolidate_with_excel_com(
+            DOWNLOAD_DIR, downloaded_files
+        )
         print("\nIslem tamamlandi.")
         print(f"Secili donem: {selected_label}")
         print(f"Ekrandaki tarih ozeti: {heading_text}")
