@@ -5,7 +5,7 @@ Selenium ile BDDK haftalik bulten indirmelerini yapar ve Excel COM ile
 calisma kitaplarini formatlarini koruyarak tek XLSX dosyasinda birlestirir.
 """
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import argparse
 import csv
@@ -206,39 +206,116 @@ def parse_heading_date(heading_text: str):
         return None
 
 
-def select_latest_period(driver):
+CALENDAR_URL = "https://www.bddk.org.tr/Veri/Detay/71"
+TURKEY_TZ = timezone(timedelta(hours=3))
+
+
+def turkey_now():
+    return datetime.now(TURKEY_TZ)
+
+
+def parse_publication_calendar(rows):
+    """Return {(report year, week): scheduled publication time in Turkey}."""
+    schedule = {}
+    for row in rows:
+        normalized = " ".join(row.split())
+        if not re.search(r"Haftalık Bankacılık Sektörü Verileri", normalized, re.I):
+            continue
+        match = re.search(
+            r"(\d{1,2})\.\s*Hafta\s+(\d{4})\s+"
+            r"(\d{2}\.\d{2}\.\d{4})\s+(\d{2}:\d{2})",
+            normalized, re.I,
+        )
+        if not match:
+            continue
+        week, year = int(match[1]), int(match[2])
+        if not 1 <= week <= 53:
+            continue
+        published = datetime.strptime(
+            f"{match[3]} {match[4]}", "%d.%m.%Y %H:%M"
+        ).replace(tzinfo=TURKEY_TZ)
+        key = (year, week)
+        # If a revised calendar and an older entry coexist, use the later time.
+        schedule[key] = max(schedule.get(key, published), published)
+    return schedule
+
+
+def load_publication_calendar(driver):
     runtime = deps()
-    yil_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Yil"))
-    yil_options = [
-        opt.text.strip()
-        for opt in yil_select.options
-        if opt.text.strip().isdigit()
-    ]
-    if not yil_options:
-        raise RuntimeError("Yil secenekleri okunamadi.")
+    driver.get(CALENDAR_URL)
+    def read_schedule(current_driver):
+        rows = current_driver.find_elements(runtime["By"].CSS_SELECTOR, "tr")
+        return parse_publication_calendar(
+            row.get_attribute("textContent") or "" for row in rows
+        ) or False
+    try:
+        schedule = runtime["WebDriverWait"](driver, 25).until(read_schedule)
+    except Exception as exc:
+        raise RuntimeError(
+            "BDDK resmi yayim takvimi okunamadi. Yanlis hafta secmemek icin "
+            "islem durduruldu; mevcut rapor korundu."
+        ) from exc
+    now = turkey_now()
+    eligible = [published for published in schedule.values() if published <= now]
+    if not eligible or now - max(eligible) > timedelta(days=21):
+        raise RuntimeError("BDDK yayim takvimi guncel degil veya uygun hafta yok.")
+    print(f"BDDK yayim takvimi okundu: {len(schedule)} haftalik kayit.")
+    return schedule
 
-    selected_year_text = max(yil_options, key=lambda text: int(text))
-    yil_select.select_by_visible_text(selected_year_text)
-    print(f"Yil secildi: {selected_year_text}")
-    time.sleep(2)
 
-    donem_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Donem"))
-    selected_year = int(selected_year_text)
-    periods = [(parse_donem_to_date(opt.text.strip(), selected_year), idx, opt.text.strip())
-               for idx, opt in enumerate(donem_select.options)]
-    periods = [item for item in periods if item[0] and item[0] <= date.today()]
-    if not periods:
-        raise RuntimeError("Gecerli hafta secenegi bulunamadi; BDDK donem formatini kontrol edin.")
-    selected_date, selected_idx, selected_text = max(periods, key=lambda item: item[0])
-    donem_select.select_by_index(selected_idx)
-    print(f"Donem secildi: {selected_text}")
+def period_calendar_key(label, year, report_date):
+    # Prefer BDDK's explicit week label; ISO week is a fallback only.
+    explicit = re.search(r"(?<!\d)(\d{1,2})\.?\s*Hafta\b", label, re.I)
+    if explicit:
+        return year, int(explicit[1])
+    iso = report_date.isocalendar()
+    return iso[0], iso[1]
 
-    return (
-        selected_year,
-        selected_idx,
-        selected_text,
-        parse_donem_to_date(selected_text, selected_year),
-    )
+
+def select_latest_period(driver, schedule, before_date=None):
+    runtime = deps()
+    now = turkey_now()
+    eligible = {key: published for key, published in schedule.items() if published <= now}
+    year_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Yil"))
+    years = sorted({int(opt.text.strip()) for opt in year_select.options
+                    if opt.text.strip().isdigit()}, reverse=True)
+    # Include the previous year, especially before the first January release.
+    years = [year for year in years if year >= now.year - 1 and year <= now.year]
+    for year in years:
+        year_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Yil"))
+        if year_select.first_selected_option.text.strip() != str(year):
+            old_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Donem"))
+            old_options = [(opt.text, opt.get_attribute("value")) for opt in old_select.options]
+            year_select.select_by_visible_text(str(year))
+            def refreshed(d):
+                current = runtime["Select"](d.find_element(runtime["By"].ID, "Donem"))
+                options = [(opt.text, opt.get_attribute("value")) for opt in current.options]
+                return options and options != old_options
+            runtime["WebDriverWait"](driver, 20).until(refreshed)
+        periods = runtime["Select"](driver.find_element(runtime["By"].ID, "Donem"))
+        candidates = []
+        for index, option in enumerate(periods.options):
+            label = option.text.strip()
+            report_date = parse_donem_to_date(label, year)
+            if report_date is None or report_date > now.date():
+                continue
+            if before_date is not None and report_date >= before_date:
+                continue
+            key = period_calendar_key(label, year, report_date)
+            published = eligible.get(key)
+            if published is None or published.date() < report_date:
+                continue
+            # Prevent accidental use of a stale or mismatched year/week label.
+            if published.date() - report_date > timedelta(days=21):
+                continue
+            candidates.append((report_date, index, label, published, key))
+        if candidates:
+            report_date, index, label, published, key = max(candidates, key=lambda item: item[0])
+            periods.select_by_index(index)
+            print(f"Yayim takvimine gore secildi: {key[0]} / {key[1]}. hafta "
+                  f"({report_date}); yayim: {published:%d.%m.%Y %H:%M} TSİ")
+            return year, index, label, report_date
+    raise RuntimeError("Resmi takvime gore uygun ve eslesen yayinlanmis donem bulunamadi.")
 
 
 def select_taraf_mevduat_kamu(wait):
@@ -777,6 +854,7 @@ def run_downloads(local_dir: Path):
     wait = runtime["WebDriverWait"](driver, 30)
 
     try:
+        schedule = load_publication_calendar(driver)
         driver.get(URL)
         try:
             cookie_btn = runtime["WebDriverWait"](driver, 5).until(
@@ -791,29 +869,25 @@ def run_downloads(local_dir: Path):
         except Exception:
             pass
 
-        selected_year, selected_idx, selected_text, selected_date = select_latest_period(
-            driver
-        )
-        select_taraf_mevduat_kamu(wait)
-        print("Taraf secildi: Mevduat-Kamu")
-
-        selected_label = f"{selected_year} - {selected_text}"
-        matched, heading_text, _reported_date = show_selected_and_reported_period(
-            wait, selected_label, selected_date
-        )
-        if not matched:
-            donem_select = runtime["Select"](driver.find_element(runtime["By"].ID, "Donem"))
-            older = [(parse_donem_to_date(opt.text.strip(), selected_year), idx, opt.text.strip())
-                     for idx, opt in enumerate(donem_select.options)]
-            older = [item for item in older if item[0] and item[0] < selected_date]
-            if older:
-                selected_date, fallback_idx, fallback_text = max(older, key=lambda item: item[0])
-                donem_select.select_by_index(fallback_idx)
-                selected_label = f"{selected_year} - {fallback_text}"
-                print(f"[WARNING] Bir onceki hafta deneniyor: {selected_label}")
-                matched, heading_text, _reported_date = show_selected_and_reported_period(wait, selected_label, selected_date)
-            if not matched:
-                raise RuntimeError("Secilen ve ekrandaki rapor donemi uyusmuyor. Indirme durduruldu.")
+        before_date = None
+        for attempt in range(4):
+            selected_year, selected_idx, selected_text, selected_date = select_latest_period(
+                driver, schedule, before_date=before_date
+            )
+            select_taraf_mevduat_kamu(wait)
+            print("Taraf secildi: Mevduat-Kamu")
+            select_bilgi(wait, BILGI_ITEMS[0])
+            select_currency(wait, "TL")
+            selected_label = f"{selected_year} - {selected_text}"
+            matched, heading_text, _reported_date = show_selected_and_reported_period(
+                wait, selected_label, selected_date
+            )
+            if matched:
+                break
+            before_date = selected_date
+            print(f"[WARNING] Takvimde yayim zamani gelmis ancak veri tarihi uyusmuyor: {selected_label}. Onceki hafta deneniyor.")
+        else:
+            raise RuntimeError("Son 4 uygun haftada veri tarihi dogrulanamadi. Eski rapor korundu.")
 
         downloaded_files = []
         for bilgi in BILGI_ITEMS:
